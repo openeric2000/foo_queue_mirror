@@ -3,7 +3,7 @@
 #include <functional>
 #include <vector>
 
-DECLARE_COMPONENT_VERSION("Queue Mirror", "1.3.2",
+DECLARE_COMPONENT_VERSION("Queue Mirror", "1.3.3",
 	"Mirrors the playback queue into a regular playlist that you create yourself.\n"
 	"By default it uses the queue playlist of the Nocturne theme (named \"Queue\" in the English edition, or the Traditional Chinese name used by the Chinese edition); enter another name in Preferences > Tools > Queue Mirror.\n"
 	"Sync is queue -> playlist. Deleting items in the playlist also removes them from the queue;\n"
@@ -58,6 +58,49 @@ namespace {
 		});
 	}
 
+	// 佇列項目記的是「哪份清單的第幾首」。那份清單整份換掉（例如切到別的資料夾）之後，
+	// 那個位置已經是別首歌，fb2k 輪到它或雙擊它時會把它當失效項目丟掉、什麼都不播（2026-12-01 主環境重現）。
+	// 所以清單一有變動就檢查：位置對不上本人的項目，改成只記這首歌的佇列項目，順序不變。
+	bool g_fixPending = false;
+	bool g_fixing = false;
+
+	bool isStale(playlist_manager* pm, const t_playback_queue_item& e) {
+		if (e.m_playlist == pfc_infinite) return false;
+		metadb_handle_ptr h;
+		if (!pm->playlist_get_item_handle(h, e.m_playlist, e.m_item)) return true;
+		return h != e.m_handle;
+	}
+
+	void fixStaleQueueNow() {
+		auto pm = playlist_manager::get();
+		pfc::list_t<t_playback_queue_item> queue;
+		pm->queue_get_contents(queue);
+		size_t stale = 0;
+		for (size_t i = 0; i < queue.get_size(); ++i) {
+			if (isStale(pm.get_ptr(), queue[i])) ++stale;
+		}
+		if (stale == 0) return;
+
+		g_fixing = true;
+		pm->queue_flush();
+		for (size_t i = 0; i < queue.get_size(); ++i) {
+			const auto& e = queue[i];
+			if (isStale(pm.get_ptr(), e)) pm->queue_add_item(e.m_handle);
+			else pm->queue_add_item_playlist(e.m_playlist, e.m_item);
+		}
+		g_fixing = false;
+		FB2K_console_formatter() << "Queue Mirror: kept " << (uint32_t)stale << " queue item(s) whose playlist position changed";
+	}
+
+	void scheduleFixStale() {
+		if (g_fixPending || g_fixing) return;
+		g_fixPending = true;
+		fb2k::inMainThread([] {
+			g_fixPending = false;
+			fixStaleQueueNow();
+		});
+	}
+
 	class queue_cb : public playback_queue_callback {
 	public:
 		void on_changed(t_change_origin) override { scheduleSync(); }
@@ -67,9 +110,19 @@ namespace {
 	// 使用者建立或改名清單時也要同步，才不必等到下一次佇列變動
 	class pl_watch : public playlist_callback_impl_base {
 	public:
-		pl_watch() : playlist_callback_impl_base(flag_on_playlist_created | flag_on_playlist_renamed | flag_on_items_removing) {}
+		pl_watch() : playlist_callback_impl_base(flag_on_playlist_created | flag_on_playlist_renamed | flag_on_items_removing
+			| flag_on_items_added | flag_on_items_reordered | flag_on_items_removed | flag_on_items_replaced
+			| flag_on_playlists_reorder | flag_on_playlists_removed) {}
 		void on_playlist_created(t_size, const char*, t_size) override { scheduleSync(); }
 		void on_playlist_renamed(t_size, const char*, t_size) override { scheduleSync(); }
+
+		// 清單內容或清單順序一變，佇列記的位置就可能對不上，延後到主執行緒檢查（callback 內不能動佇列）
+		void on_items_added(t_size, t_size, metadb_handle_list_cref, const bit_array&) override { scheduleFixStale(); }
+		void on_items_reordered(t_size, const t_size*, t_size) override { scheduleFixStale(); }
+		void on_items_removed(t_size, const bit_array&, t_size, t_size) override { scheduleFixStale(); }
+		void on_items_replaced(t_size, const bit_array&, const pfc::list_base_const_t<t_on_items_replaced_entry>&) override { scheduleFixStale(); }
+		void on_playlists_reorder(const t_size*, t_size) override { scheduleFixStale(); }
+		void on_playlists_removed(const bit_array&, t_size, t_size) override { scheduleFixStale(); }
 
 		// 使用者在映射清單中刪除曲目時，同步從真正的佇列移除
 		void on_items_removing(t_size playlist, const bit_array& mask, t_size oldCount, t_size) override {
