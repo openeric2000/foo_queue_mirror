@@ -25,8 +25,15 @@ namespace {
 		return true;
 	}
 
+	// fb2k 已經收到播放指令、還沒開檔的這段時間不要動對應清單：從對應清單雙擊佇列裡的歌時，
+	// 這時清空重建清單，fb2k 要播的那一列就不在了，結果什麼都不播（2026-12-01 219 重現）。
+	// 開始播（new_track）或停止時再補做一次同步。
+	bool g_playbackStarting = false;
+	bool g_syncDeferred = false;
+
 	void syncNow() {
 		if (g_syncing) return;
+		if (g_playbackStarting) { g_syncDeferred = true; return; }
 		const size_t idx = qpl::findMirrorPlaylist();
 		if (idx == SIZE_MAX) return;
 
@@ -153,15 +160,34 @@ namespace {
 		}
 	};
 
+	class play_watch : public play_callback_impl_base {
+	public:
+		play_watch() : play_callback_impl_base(flag_on_playback_starting | flag_on_playback_new_track | flag_on_playback_stop) {}
+		void on_playback_starting(play_control::t_track_command, bool) override { g_playbackStarting = true; }
+		void on_playback_new_track(metadb_handle_ptr) override { startFinished(); }
+		void on_playback_stop(play_control::t_stop_reason) override { startFinished(); }
+	private:
+		static void startFinished() {
+			g_playbackStarting = false;
+			if (g_syncDeferred) {
+				g_syncDeferred = false;
+				FB2K_console_formatter() << "Queue Mirror: synced after playback start";
+				scheduleSync();
+			}
+		}
+	};
+
 	class lifecycle : public initquit {
 	public:
 		void on_init() override {
 			m_watch = std::make_unique<pl_watch>();
+			m_play = std::make_unique<play_watch>();
 			scheduleSync();
 		}
-		void on_quit() override { m_watch.reset(); }
+		void on_quit() override { m_play.reset(); m_watch.reset(); }
 	private:
 		std::unique_ptr<pl_watch> m_watch;
+		std::unique_ptr<play_watch> m_play;
 	};
 	FB2K_SERVICE_FACTORY(lifecycle);
 }
